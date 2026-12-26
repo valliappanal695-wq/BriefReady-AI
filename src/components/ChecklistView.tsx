@@ -29,6 +29,7 @@ export function ChecklistView({
 
   const completedCount = checklist.filter((item) => item.completed).length;
   const totalCount = checklist.length;
+  const pendingCount = Math.max(0, totalCount - completedCount);
   const approvalCount = checklist.filter((item) => item.needsClientApproval).length;
   const progressPct = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
 
@@ -125,10 +126,10 @@ export function ChecklistView({
           <div className="space-y-2.5 flex-1 max-w-md">
             <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
               <span className="font-semibold text-white tabular-nums">
-                {completedCount} of {totalCount} completed
+                {completedCount} completed · {pendingCount} pending
               </span>
               <span className="font-mono text-xs font-semibold text-violet-300 tabular-nums">
-                {progressPct}%
+                {completedCount}/{totalCount} ({progressPct}%)
               </span>
             </div>
             <div
@@ -276,7 +277,7 @@ export function ChecklistView({
                         type="checkbox"
                         checked={item.completed}
                         onChange={() => toggleCompleted(item.id)}
-                        className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-950 accent-violet-500 focus:ring-violet-500 cursor-pointer shrink-0"
+                        className="mt-0.5 h-5 w-5 sm:h-4 sm:w-4 rounded border-slate-600 bg-slate-950 accent-violet-500 focus:ring-violet-500 cursor-pointer shrink-0"
                       />
                       <div className="min-w-0 flex-1 space-y-1.5">
                         <label

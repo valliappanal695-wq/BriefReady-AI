@@ -5,6 +5,10 @@ export type AppView =
   | 'workspace'
   | 'resolution-center'
   | 'management'
+  | 'dashboard'
+  | 'suggestions'
+  | 'tasks'
+  | 'messages'
   | 'review'
   | 'results'
   | 'resolve'
@@ -28,6 +32,10 @@ const VIEW_TITLES: Record<AppView, string> = {
   workspace: 'Project Workspace',
   'resolution-center': 'Resolution Center',
   management: 'Project Management',
+  dashboard: 'AI Dashboard',
+  suggestions: 'Smart Suggestions',
+  tasks: 'Tasks & Kanban',
+  messages: 'Client Messages',
   review: 'New Project',
   results: 'Analysis Results',
   resolve: 'Missing Information Resolution',

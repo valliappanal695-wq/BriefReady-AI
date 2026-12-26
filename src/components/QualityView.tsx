@@ -282,17 +282,18 @@ export function QualityView() {
     });
 
     // 7. Report formatter completeness
-    const report = formatFullReportAsText(synthetic);
+    const report = formatFullReportAsText(synthetic, []);
     const reportOk =
       report.includes('CONFIRMED REQUIREMENTS') &&
       report.includes('PROJECT BRIEF') &&
       report.includes('DELIVERABLES CHECKLIST') &&
-      report.includes('CLIENT CLARIFICATION QUESTIONS');
+      report.includes('CLIENT CLARIFICATION QUESTIONS') &&
+      report.includes('RESOLUTION HISTORY');
     results.push({
       id: 'report-export',
       name: 'Full report formatter includes all sections',
       status: reportOk ? 'pass' : 'fail',
-      detail: reportOk ? 'All 4 report sections present' : 'Missing expected report section',
+      detail: reportOk ? 'All 5 report sections present' : 'Missing expected report section',
     });
 
     setChecks(results);

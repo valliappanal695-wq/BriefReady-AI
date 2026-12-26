@@ -7,7 +7,9 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Download,
   FileText,
+  KanbanSquare,
   Lightbulb,
   ListChecks,
   Loader2,
@@ -19,24 +21,47 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ActivityEntry,
+  ActivityType,
   AnalysisItem,
   AnalyzeApiResponse,
   BriefAnalysisResult,
+  ChatMessage,
   ChecklistItem,
   ClientQuestion,
+  GeneratedMessageRecord,
   ProjectBrief,
+  ProjectTask,
   ResolutionMethod,
   ResolutionRecord,
+  SmartSuggestion,
 } from './types/brief';
 import { SAMPLE_REQUESTS } from './data/samples';
 import { formatFullReportAsText } from './utils/formatting';
-import { calculateRequirementMetrics, calculateTaskMetrics } from './utils/metrics';
+import {
+  calculateKanbanMetrics,
+  calculateProjectHealth,
+  calculateRequirementMetrics,
+  calculateTaskMetrics,
+  getTodayLocalIso,
+  normalizeKeyText,
+} from './utils/metrics';
+import {
+  MAX_SAVED_PROJECTS,
+  buildReportFilename,
+  createUniqueId,
+  downloadTextFile,
+  loadWorkspaceState,
+  saveWorkspaceState,
+  type StoredProjectRecord,
+  type StoredSourceType,
+} from './utils/storage';
 import { Header, type AppView } from './components/Header';
 import { Sidebar } from './components/Sidebar';
 import { OrbitalHome, type AnalysisFilterPreset } from './components/OrbitalHome';
 import { OrbitHubView } from './components/OrbitHubView';
 import { CopyButton } from './components/CopyButton';
-import { LoadingSkeleton } from './components/LoadingSkeleton';
+import { LoadingSkeleton, type AnalysisPhase } from './components/LoadingSkeleton';
 import { ResultsSummaryCard } from './components/ResultsSummaryCard';
 import { AnalysisView } from './components/AnalysisView';
 import { BriefView } from './components/BriefView';
@@ -48,11 +73,17 @@ import { AboutView } from './components/AboutView';
 import { EmptyWorkspaceState } from './components/EmptyWorkspaceState';
 import { ResolveView, type ResolutionTab } from './components/ResolveView';
 import { FloatingHelpChat } from './components/FloatingHelpChat';
+import { DashboardView } from './components/DashboardView';
+import { SuggestionsView } from './components/SuggestionsView';
+import { TasksKanbanView } from './components/TasksKanbanView';
+import { MessageGeneratorView } from './components/MessageGeneratorView';
 
 const MIN_CHARS = 15;
 const MAX_CHARS = 40000;
+const CLIENT_ANALYSIS_TIMEOUT_MS = 40000;
+const CLIENT_ANALYSIS_TIMEOUT_SEC = Math.round(CLIENT_ANALYSIS_TIMEOUT_MS / 1000);
 
-type InputSourceType = 'client_message' | 'project_notes';
+type InputSourceType = StoredSourceType;
 type BriefPageTab = 'document' | 'questions';
 
 interface ToastState {
@@ -60,20 +91,17 @@ interface ToastState {
   tone: 'success' | 'error';
 }
 
-interface SessionReviewRecord {
-  id: string;
-  analyzedAt: string;
-  sourceType: InputSourceType;
-  sourceText: string;
-  result: BriefAnalysisResult;
-  resolutionRecords: ResolutionRecord[];
-}
+type SessionReviewRecord = StoredProjectRecord;
 
 const VALID_VIEWS: AppView[] = [
   'home',
   'workspace',
   'resolution-center',
   'management',
+  'dashboard',
+  'suggestions',
+  'tasks',
+  'messages',
   'review',
   'results',
   'resolve',
@@ -118,20 +146,66 @@ Customers should be able to browse roasts, choose weekly or monthly deliveries, 
 };
 
 export default function App() {
+  const [initialWorkspace] = useState(() => loadWorkspaceState());
+  const initialActiveProject = initialWorkspace?.activeReviewId
+    ? initialWorkspace.projects.find((p) => p.id === initialWorkspace.activeReviewId) ?? null
+    : null;
+
   const [activeView, setActiveView] = useState<AppView>(() => parseHashToView());
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [sourceType, setSourceType] = useState<InputSourceType>('client_message');
-  const [projectText, setProjectText] = useState('');
+  const [draftId, setDraftId] = useState<string>(
+    () => initialWorkspace?.draft.draftId || createUniqueId('draft')
+  );
+  const [sourceType, setSourceType] = useState<InputSourceType>(() =>
+    initialActiveProject
+      ? initialActiveProject.sourceType
+      : initialWorkspace?.draft.sourceType || 'client_message'
+  );
+  const [projectText, setProjectText] = useState<string>(() =>
+    initialActiveProject
+      ? initialActiveProject.sourceText
+      : initialWorkspace?.draft.projectText || ''
+  );
   const [inputError, setInputError] = useState<string | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analysisPhase, setAnalysisPhase] = useState<AnalysisPhase>('validating');
+  const [analysisElapsedSec, setAnalysisElapsedSec] = useState(0);
 
-  const [activeReviewId, setActiveReviewId] = useState<string | null>(null);
-  const [analysisResult, setAnalysisResult] = useState<BriefAnalysisResult | null>(null);
-  const [analyzedSource, setAnalyzedSource] = useState('');
-  const [recentReviews, setRecentReviews] = useState<SessionReviewRecord[]>([]);
-  const [resolutionRecords, setResolutionRecords] = useState<ResolutionRecord[]>([]);
+  const [activeReviewId, setActiveReviewId] = useState<string | null>(
+    () => initialActiveProject?.id ?? null
+  );
+  const [analysisResult, setAnalysisResult] = useState<BriefAnalysisResult | null>(
+    () => initialActiveProject?.result ?? null
+  );
+  const [analyzedSource, setAnalyzedSource] = useState<string>(
+    () => initialActiveProject?.sourceText ?? ''
+  );
+  const [recentReviews, setRecentReviews] = useState<SessionReviewRecord[]>(
+    () => initialWorkspace?.projects ?? []
+  );
+  const [resolutionRecords, setResolutionRecords] = useState<ResolutionRecord[]>(
+    () => initialActiveProject?.resolutionRecords ?? []
+  );
+  const [suggestions, setSuggestions] = useState<SmartSuggestion[]>(
+    () => initialActiveProject?.suggestions ?? []
+  );
+  const [tasks, setTasks] = useState<ProjectTask[]>(
+    () => initialActiveProject?.tasks ?? []
+  );
+  const [messageHistory, setMessageHistory] = useState<GeneratedMessageRecord[]>(
+    () => initialActiveProject?.messageHistory ?? []
+  );
+  const [activityLog, setActivityLog] = useState<ActivityEntry[]>(
+    () => initialActiveProject?.activityLog ?? []
+  );
+  const [aiHealthTips, setAiHealthTips] = useState<string[]>(
+    () => initialActiveProject?.aiHealthTips ?? []
+  );
+  const [chatByProjectId, setChatByProjectId] = useState<Record<string, ChatMessage[]>>(
+    () => initialWorkspace?.chatByProjectId ?? {}
+  );
   const [pendingResolveItemId, setPendingResolveItemId] = useState<string | null>(null);
   const [pendingResolveTab, setPendingResolveTab] = useState<ResolutionTab | null>(null);
   const [analysisFilterPreset, setAnalysisFilterPreset] = useState<AnalysisFilterPreset>('all');
@@ -143,13 +217,45 @@ export default function App() {
   const [confirmReset, setConfirmReset] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
 
+  const activeProjectKey = activeReviewId ?? draftId;
+  const activeProjectKeyRef = useRef<string>(activeProjectKey);
+  activeProjectKeyRef.current = activeProjectKey;
+
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const sampleMenuRef = useRef<HTMLDivElement>(null);
   const toastTimerRef = useRef<number | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const inFlightAnalysisRef = useRef<boolean>(false);
+  const didTimeoutRef = useRef<boolean>(false);
+  const userCanceledRef = useRef<boolean>(false);
+  const elapsedTimerRef = useRef<number | null>(null);
+  const storageErrorShownRef = useRef<boolean>(false);
 
   const charCount = projectText.length;
   const wordCount = projectText.trim() ? projectText.trim().split(/\s+/).length : 0;
+
+  // Persist saved projects, active project selection, unsaved draft, and per-project AI chats to localStorage.
+  useEffect(() => {
+    const draftState =
+      activeReviewId === null
+        ? { draftId, sourceType, projectText }
+        : { draftId, sourceType: 'client_message' as InputSourceType, projectText: '' };
+
+    const outcome = saveWorkspaceState({
+      version: 1,
+      activeReviewId,
+      draft: draftState,
+      projects: recentReviews,
+      chatByProjectId,
+    });
+
+    if (!outcome.ok && !storageErrorShownRef.current) {
+      storageErrorShownRef.current = true;
+      notify(outcome.error, 'error');
+    } else if (outcome.ok) {
+      storageErrorShownRef.current = false;
+    }
+  }, [activeReviewId, draftId, sourceType, projectText, recentReviews, chatByProjectId]);
 
   // Keep hash routing synced with browser Back / Forward buttons.
   useEffect(() => {
@@ -166,6 +272,8 @@ export default function App() {
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (elapsedTimerRef.current) window.clearInterval(elapsedTimerRef.current);
+      userCanceledRef.current = true;
       abortControllerRef.current?.abort();
     };
   }, []);
@@ -220,34 +328,180 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
+  function abortInFlightAnalysis() {
+    userCanceledRef.current = true;
+    didTimeoutRef.current = false;
+    inFlightAnalysisRef.current = false;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    if (elapsedTimerRef.current) {
+      window.clearInterval(elapsedTimerRef.current);
+      elapsedTimerRef.current = null;
+    }
+    setIsAnalyzing(false);
+    setAnalysisElapsedSec(0);
+    setAnalysisPhase('validating');
+  }
+
+  function resetActiveWorkspace(toastMessage?: string) {
+    abortInFlightAnalysis();
+
+    // Clear ONLY current unsaved/active state. Previously saved projects and their chats stay intact.
+    const nextDraftId = createUniqueId('draft');
+    setDraftId(nextDraftId);
+    activeProjectKeyRef.current = nextDraftId;
+
+    setSourceType('client_message');
+    setProjectText('');
+    setInputError(null);
+    setApiError(null);
+
+    setActiveReviewId(null);
+    setAnalysisResult(null);
+    setAnalyzedSource('');
+
+    setResolutionRecords([]);
+    setSuggestions([]);
+    setTasks([]);
+    setMessageHistory([]);
+    setActivityLog([]);
+    setAiHealthTips([]);
+    setPendingResolveItemId(null);
+    setPendingResolveTab(null);
+    setAnalysisFilterPreset('all');
+    setBriefTab('document');
+    setShowSource(false);
+    setShowSampleMenu(false);
+    setConfirmReset(false);
+    setMobileMenuOpen(false);
+
+    // Clean up any unsaved draft chat entries so new drafts start completely fresh.
+    setChatByProjectId((prev) => {
+      const next: Record<string, ChatMessage[]> = {};
+      for (const [key, list] of Object.entries(prev)) {
+        if (!key.startsWith('draft-')) next[key] = list;
+      }
+      return next;
+    });
+
+    navigateView('review');
+    if (toastMessage) {
+      notify(toastMessage, 'success');
+    }
+    window.setTimeout(() => textareaRef.current?.focus(), 180);
+  }
+
   function startNewReview(clearDraft = false) {
     if (clearDraft) {
-      setProjectText('');
-      setInputError(null);
-      setApiError(null);
-      setShowSource(false);
+      resetActiveWorkspace('Fresh project workspace ready.');
+      return;
     }
     navigateView('review');
     window.setTimeout(() => textareaRef.current?.focus(), 180);
   }
 
-  function syncActiveReviewResult(
-    nextResult: BriefAnalysisResult,
-    nextRecords?: ResolutionRecord[]
-  ) {
-    setAnalysisResult(nextResult);
-    if (nextRecords !== undefined) {
-      setResolutionRecords(nextRecords);
+  function handleUpdateProjectChat(projectKey: string, nextMessages: ChatMessage[]) {
+    setChatByProjectId((prev) => {
+      if (nextMessages.length === 0) {
+        if (!(projectKey in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[projectKey];
+        return copy;
+      }
+      return { ...prev, [projectKey]: nextMessages };
+    });
+  }
+
+  function handleDownloadReport() {
+    if (!analysisResult) return;
+    const content = formatFullReportAsText(analysisResult, resolutionRecords, tasks);
+    const filename = buildReportFilename(analysisResult.projectTitle);
+    if (downloadTextFile(filename, content)) {
+      notify('Full report downloaded as .txt.', 'success');
+    } else {
+      notify('Could not download report file in this browser.', 'error');
     }
+  }
+
+  interface ProjectExtrasPatch {
+    suggestions?: SmartSuggestion[];
+    tasks?: ProjectTask[];
+    messageHistory?: GeneratedMessageRecord[];
+    activityLog?: ActivityEntry[];
+    aiHealthTips?: string[];
+  }
+
+  function makeActivity(type: ActivityType, message: string): ActivityEntry {
+    return {
+      id: createUniqueId('act'),
+      type,
+      message,
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  function syncActiveProjectExtras(patch: ProjectExtrasPatch) {
+    const nowIso = new Date().toISOString();
+    if (patch.suggestions !== undefined) setSuggestions(patch.suggestions);
+    if (patch.tasks !== undefined) setTasks(patch.tasks);
+    if (patch.messageHistory !== undefined) setMessageHistory(patch.messageHistory);
+    if (patch.activityLog !== undefined) setActivityLog(patch.activityLog);
+    if (patch.aiHealthTips !== undefined) setAiHealthTips(patch.aiHealthTips);
     if (activeReviewId) {
       setRecentReviews((prev) =>
         prev.map((rec) =>
           rec.id === activeReviewId
             ? {
                 ...rec,
+                updatedAt: nowIso,
+                ...(patch.suggestions !== undefined ? { suggestions: patch.suggestions } : {}),
+                ...(patch.tasks !== undefined ? { tasks: patch.tasks } : {}),
+                ...(patch.messageHistory !== undefined
+                  ? { messageHistory: patch.messageHistory }
+                  : {}),
+                ...(patch.activityLog !== undefined ? { activityLog: patch.activityLog } : {}),
+                ...(patch.aiHealthTips !== undefined ? { aiHealthTips: patch.aiHealthTips } : {}),
+              }
+            : rec
+        )
+      );
+    }
+  }
+
+  function syncActiveReviewResult(
+    nextResult: BriefAnalysisResult,
+    nextRecords?: ResolutionRecord[],
+    extras?: ProjectExtrasPatch
+  ) {
+    const nowIso = new Date().toISOString();
+    setAnalysisResult(nextResult);
+    if (nextRecords !== undefined) {
+      setResolutionRecords(nextRecords);
+    }
+    if (extras?.suggestions !== undefined) setSuggestions(extras.suggestions);
+    if (extras?.tasks !== undefined) setTasks(extras.tasks);
+    if (extras?.messageHistory !== undefined) setMessageHistory(extras.messageHistory);
+    if (extras?.activityLog !== undefined) setActivityLog(extras.activityLog);
+    if (extras?.aiHealthTips !== undefined) setAiHealthTips(extras.aiHealthTips);
+    if (activeReviewId) {
+      setRecentReviews((prev) =>
+        prev.map((rec) =>
+          rec.id === activeReviewId
+            ? {
+                ...rec,
+                updatedAt: nowIso,
                 result: nextResult,
                 resolutionRecords:
                   nextRecords !== undefined ? nextRecords : rec.resolutionRecords,
+                ...(extras?.suggestions !== undefined ? { suggestions: extras.suggestions } : {}),
+                ...(extras?.tasks !== undefined ? { tasks: extras.tasks } : {}),
+                ...(extras?.messageHistory !== undefined
+                  ? { messageHistory: extras.messageHistory }
+                  : {}),
+                ...(extras?.activityLog !== undefined ? { activityLog: extras.activityLog } : {}),
+                ...(extras?.aiHealthTips !== undefined
+                  ? { aiHealthTips: extras.aiHealthTips }
+                  : {}),
               }
             : rec
         )
@@ -256,18 +510,78 @@ export default function App() {
   }
 
   function loadSample(sampleText: string, label: string) {
+    abortInFlightAnalysis();
+    const nextDraftId = createUniqueId('draft');
+    setDraftId(nextDraftId);
+    activeProjectKeyRef.current = nextDraftId;
+
+    setActiveReviewId(null);
+    setAnalysisResult(null);
+    setAnalyzedSource('');
+    setResolutionRecords([]);
+    setSuggestions([]);
+    setTasks([]);
+    setMessageHistory([]);
+    setActivityLog([]);
+    setAiHealthTips([]);
+    setPendingResolveItemId(null);
+    setPendingResolveTab(null);
+    setAnalysisFilterPreset('all');
+    setBriefTab('document');
+    setShowSource(false);
+    setConfirmReset(false);
+    setChatByProjectId((prev) => {
+      const next: Record<string, ChatMessage[]> = {};
+      for (const [key, list] of Object.entries(prev)) {
+        if (!key.startsWith('draft-')) next[key] = list;
+      }
+      return next;
+    });
+
     setProjectText(sampleText);
     setSourceType('client_message');
     setInputError(null);
     setApiError(null);
     setShowSampleMenu(false);
     navigateView('review');
-    notify(`Loaded "${label}" sample request.`, 'success');
+    notify(`Loaded "${label}" sample request into a fresh draft.`, 'success');
     window.setTimeout(() => textareaRef.current?.focus(), 160);
   }
 
+  function cancelAnalysis() {
+    if (!inFlightAnalysisRef.current) return;
+    userCanceledRef.current = true;
+    didTimeoutRef.current = false;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    inFlightAnalysisRef.current = false;
+    if (elapsedTimerRef.current) {
+      window.clearInterval(elapsedTimerRef.current);
+      elapsedTimerRef.current = null;
+    }
+    setIsAnalyzing(false);
+    setAnalysisElapsedSec(0);
+    setAnalysisPhase('validating');
+    setApiError('Analysis was cancelled. Your project text is still preserved below.');
+    notify('Analysis cancelled.', 'success');
+  }
+
+  function isValidAnalysisResult(value: unknown): value is BriefAnalysisResult {
+    if (!value || typeof value !== 'object') return false;
+    const r = value as Partial<BriefAnalysisResult>;
+    return (
+      Array.isArray(r.confirmed) &&
+      Array.isArray(r.unclear) &&
+      Array.isArray(r.missing) &&
+      Array.isArray(r.checklist) &&
+      Array.isArray(r.questions) &&
+      Boolean(r.brief && typeof r.brief === 'object')
+    );
+  }
+
   async function runAnalysis(sourceOverride?: string) {
-    if (isAnalyzing) return;
+    // Synchronous guard prevents duplicate requests from rapid double-clicks or repeated Ctrl+Enter.
+    if (inFlightAnalysisRef.current || isAnalyzing) return;
 
     const rawText = sourceOverride !== undefined ? sourceOverride : projectText;
     const trimmed = rawText.trim();
@@ -301,19 +615,38 @@ export default function App() {
       return;
     }
 
+    const requestOriginKey = activeProjectKeyRef.current;
+    const requestSourceType = sourceType;
+    inFlightAnalysisRef.current = true;
+    didTimeoutRef.current = false;
+    userCanceledRef.current = false;
     setIsAnalyzing(true);
+    setAnalysisPhase('validating');
+    setAnalysisElapsedSec(0);
     setConfirmReset(false);
+
+    const startedMs = Date.now();
+    if (elapsedTimerRef.current) window.clearInterval(elapsedTimerRef.current);
+    elapsedTimerRef.current = window.setInterval(() => {
+      setAnalysisElapsedSec(Math.floor((Date.now() - startedMs) / 1000));
+    }, 500);
+
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    const timeoutId = window.setTimeout(() => controller.abort(), 60000);
+    const timeoutId = window.setTimeout(() => {
+      didTimeoutRef.current = true;
+      controller.abort();
+    }, CLIENT_ANALYSIS_TIMEOUT_MS);
 
     try {
       const textWithContext =
-        sourceType === 'project_notes'
+        requestSourceType === 'project_notes'
           ? `[Source type: Discovery / Project Notes]\n\n${trimmed}`
           : trimmed;
+
+      setAnalysisPhase('analyzing');
 
       const response = await fetch('/api/analyze', {
         method: 'POST',
@@ -326,85 +659,156 @@ export default function App() {
         | (AnalyzeApiResponse & { error?: string })
         | null;
 
+      // Discard response if cancelled or if the user switched/created another project mid-request.
+      if (userCanceledRef.current || activeProjectKeyRef.current !== requestOriginKey) return;
+
       if (!response.ok || !payload?.result) {
         const message =
           payload?.error ||
-          'We could not complete the analysis right now. Please check your connection and try again.';
+          `Analysis failed (status ${response.status}). Your input is preserved—please click Retry Analysis.`;
         setApiError(message);
         navigateView('review');
         notify(message, 'error');
         return;
       }
 
-      const reviewId = `rev-${Date.now()}`;
+      setAnalysisPhase('parsing');
+
+      if (!isValidAnalysisResult(payload.result)) {
+        const message =
+          'The AI returned an incomplete response. Your input is preserved—please click Retry Analysis.';
+        setApiError(message);
+        navigateView('review');
+        notify(message, 'error');
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const reviewId = createUniqueId('rev');
+      const initialActivity: ActivityEntry[] = [
+        {
+          id: createUniqueId('act'),
+          type: 'analysis',
+          message: `Completed AI analysis (${payload.result.confirmed.length} confirmed, ${payload.result.unclear.length} unclear, ${payload.result.missing.length} missing).`,
+          timestamp: nowIso,
+        },
+      ];
       const newRecord: SessionReviewRecord = {
         id: reviewId,
-        analyzedAt: payload.analyzedAt || new Date().toISOString(),
-        sourceType,
+        analyzedAt: payload.analyzedAt || nowIso,
+        updatedAt: nowIso,
+        sourceType: requestSourceType,
         sourceText: trimmed,
         result: payload.result,
         resolutionRecords: [],
+        suggestions: [],
+        tasks: [],
+        messageHistory: [],
+        activityLog: initialActivity,
+        aiHealthTips: [],
       };
 
+      // Move ONLY this draft's conversation history to the newly saved project ID.
+      if (requestOriginKey.startsWith('draft-')) {
+        setChatByProjectId((prev) => {
+          const draftChat = prev[requestOriginKey];
+          if (!draftChat || draftChat.length === 0) return prev;
+          const copy = { ...prev };
+          delete copy[requestOriginKey];
+          copy[reviewId] = draftChat;
+          return copy;
+        });
+        setDraftId(createUniqueId('draft'));
+      }
+
+      activeProjectKeyRef.current = reviewId;
       setActiveReviewId(reviewId);
       setAnalysisResult(payload.result);
       setAnalyzedSource(trimmed);
+      setProjectText(trimmed);
       setResolutionRecords([]);
+      setSuggestions([]);
+      setTasks([]);
+      setMessageHistory([]);
+      setActivityLog(initialActivity);
+      setAiHealthTips([]);
       setPendingResolveItemId(null);
-      setRecentReviews((prev) => [newRecord, ...prev].slice(0, 12));
+      setPendingResolveTab(null);
+      setAnalysisFilterPreset('all');
+      setRecentReviews((prev) => [newRecord, ...prev].slice(0, MAX_SAVED_PROJECTS));
       setShowSource(false);
       setBriefTab('document');
-      notify('Analysis complete! Explore results, brief editor, and progress.', 'success');
+      notify('Analysis complete! Saved to your browser.', 'success');
       navigateView('results');
     } catch (err) {
+      if (userCanceledRef.current || activeProjectKeyRef.current !== requestOriginKey) return;
       const isAbort = err instanceof DOMException && err.name === 'AbortError';
-      const message = isAbort
-        ? 'The analysis request timed out. Please try again with the same text or a shorter section.'
-        : 'Unable to reach the analysis service. Please check your network connection and try again.';
+      const message =
+        isAbort && didTimeoutRef.current
+          ? `The AI analysis timed out after ${CLIENT_ANALYSIS_TIMEOUT_SEC} seconds. Your input is preserved—please click Retry Analysis or shorten very long notes.`
+          : 'Unable to reach the analysis service. Please check your connection and click Retry Analysis.';
       setApiError(message);
       navigateView('review');
       notify(message, 'error');
     } finally {
       window.clearTimeout(timeoutId);
-      setIsAnalyzing(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        inFlightAnalysisRef.current = false;
+        if (elapsedTimerRef.current) {
+          window.clearInterval(elapsedTimerRef.current);
+          elapsedTimerRef.current = null;
+        }
+        setIsAnalyzing(false);
+        setAnalysisPhase('validating');
+      }
     }
   }
 
   function handleResetConfirmed() {
-    setProjectText('');
-    setAnalysisResult(null);
-    setAnalyzedSource('');
-    setActiveReviewId(null);
-    setResolutionRecords([]);
-    setPendingResolveItemId(null);
-    setInputError(null);
-    setApiError(null);
-    setShowSource(false);
-    setConfirmReset(false);
-    notify('Active review cleared.', 'success');
-    navigateView('review');
-    window.setTimeout(() => textareaRef.current?.focus(), 140);
+    resetActiveWorkspace('Active project cleared. Saved projects were kept.');
   }
 
   function openRecentReview(record: SessionReviewRecord) {
+    abortInFlightAnalysis();
+    activeProjectKeyRef.current = record.id;
     setActiveReviewId(record.id);
     setSourceType(record.sourceType);
     setAnalysisResult(record.result);
     setAnalyzedSource(record.sourceText);
     setProjectText(record.sourceText);
     setResolutionRecords(record.resolutionRecords || []);
+    setSuggestions(record.suggestions || []);
+    setTasks(record.tasks || []);
+    setMessageHistory(record.messageHistory || []);
+    setActivityLog(record.activityLog || []);
+    setAiHealthTips(record.aiHealthTips || []);
     setPendingResolveItemId(null);
+    setPendingResolveTab(null);
+    setAnalysisFilterPreset('all');
+    setBriefTab('document');
     setInputError(null);
     setApiError(null);
     setShowSource(false);
+    setShowSampleMenu(false);
     setConfirmReset(false);
+    setMobileMenuOpen(false);
     navigateView('results');
   }
 
   function deleteRecentReview(id: string) {
     setRecentReviews((prev) => prev.filter((item) => item.id !== id));
-    if (activeReviewId === id) setActiveReviewId(null);
-    notify('Removed from session history.', 'success');
+    setChatByProjectId((prev) => {
+      if (!(id in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
+    if (activeReviewId === id) {
+      resetActiveWorkspace('Project deleted.');
+      return;
+    }
+    notify('Saved project removed.', 'success');
   }
 
   function handleTextareaKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
@@ -424,7 +828,8 @@ export default function App() {
 
   function updateBrief(brief: ProjectBrief) {
     if (!analysisResult) return;
-    syncActiveReviewResult({ ...analysisResult, brief });
+    const nextLog = [makeActivity('brief', 'Updated Project Brief document.'), ...activityLog].slice(0, 40);
+    syncActiveReviewResult({ ...analysisResult, brief }, undefined, { activityLog: nextLog });
   }
 
   function updateTitle(projectTitle: string) {
@@ -434,12 +839,389 @@ export default function App() {
 
   function updateChecklist(checklist: ChecklistItem[]) {
     if (!analysisResult) return;
-    syncActiveReviewResult({ ...analysisResult, checklist });
+    const prevById = new Map(analysisResult.checklist.map((item) => [item.id, item]));
+    const nextById = new Map(checklist.map((item) => [item.id, item]));
+    const nowIso = new Date().toISOString();
+
+    // Bidirectional sync: reflect checklist completions/re-opens on linked Kanban tasks.
+    let tasksChanged = false;
+    const nextTasks = tasks.map((task) => {
+      if (!task.linkedChecklistId) return task;
+      const nextItem = nextById.get(task.linkedChecklistId);
+      if (!nextItem) {
+        tasksChanged = true;
+        return { ...task, linkedChecklistId: undefined };
+      }
+      const prevItem = prevById.get(task.linkedChecklistId);
+      if (prevItem && prevItem.completed !== nextItem.completed) {
+        if (nextItem.completed && task.status !== 'completed') {
+          tasksChanged = true;
+          return { ...task, status: 'completed' as const, updatedAt: nowIso };
+        }
+        if (!nextItem.completed && task.status === 'completed') {
+          tasksChanged = true;
+          return { ...task, status: 'todo' as const, updatedAt: nowIso };
+        }
+      }
+      return task;
+    });
+
+    const completedChanged = checklist.some((item) => {
+      const prev = prevById.get(item.id);
+      return prev && prev.completed !== item.completed;
+    });
+    const nextLog = completedChanged
+      ? [
+          makeActivity('checklist', 'Updated Deliverables Checklist progress.'),
+          ...activityLog,
+        ].slice(0, 40)
+      : activityLog;
+
+    syncActiveReviewResult(
+      { ...analysisResult, checklist },
+      undefined,
+      {
+        ...(tasksChanged ? { tasks: nextTasks } : {}),
+        ...(completedChanged ? { activityLog: nextLog } : {}),
+      }
+    );
   }
 
   function updateQuestions(questions: ClientQuestion[]) {
     if (!analysisResult) return;
     syncActiveReviewResult({ ...analysisResult, questions });
+  }
+
+  function handleUpdateTasks(nextTasks: ProjectTask[], activityMsg?: string) {
+    if (!analysisResult) {
+      syncActiveProjectExtras({
+        tasks: nextTasks,
+        ...(activityMsg
+          ? { activityLog: [makeActivity('task', activityMsg), ...activityLog].slice(0, 40) }
+          : {}),
+      });
+      return;
+    }
+
+    // Bidirectional sync: reflect Kanban moves to/from Completed on linked Checklist items.
+    let checklistChanged = false;
+    const statusByChecklistId = new Map<string, boolean>();
+    for (const task of nextTasks) {
+      if (task.linkedChecklistId) {
+        statusByChecklistId.set(task.linkedChecklistId, task.status === 'completed');
+      }
+    }
+    const nextChecklist = analysisResult.checklist.map((item) => {
+      if (!statusByChecklistId.has(item.id)) return item;
+      const shouldBeDone = statusByChecklistId.get(item.id) as boolean;
+      if (item.completed !== shouldBeDone) {
+        checklistChanged = true;
+        return { ...item, completed: shouldBeDone };
+      }
+      return item;
+    });
+
+    const nextLog = activityMsg
+      ? [makeActivity('task', activityMsg), ...activityLog].slice(0, 40)
+      : activityLog;
+
+    if (checklistChanged) {
+      syncActiveReviewResult(
+        { ...analysisResult, checklist: nextChecklist },
+        undefined,
+        { tasks: nextTasks, activityLog: nextLog }
+      );
+    } else {
+      syncActiveProjectExtras({ tasks: nextTasks, activityLog: nextLog });
+    }
+  }
+
+  function handleSyncChecklistToTasks() {
+    if (!analysisResult) return;
+    const nowIso = new Date().toISOString();
+    const today = getTodayLocalIso();
+    const linkedIds = new Set(
+      tasks.map((t) => t.linkedChecklistId).filter((v): v is string => Boolean(v))
+    );
+    const unlinkedByNormTitle = new Map<string, number>();
+    tasks.forEach((t, idx) => {
+      if (!t.linkedChecklistId) {
+        unlinkedByNormTitle.set(normalizeKeyText(t.title), idx);
+      }
+    });
+
+    const updatedTasks = [...tasks];
+    let createdCount = 0;
+    let linkedCount = 0;
+
+    for (const item of analysisResult.checklist) {
+      if (linkedIds.has(item.id)) continue;
+      const norm = normalizeKeyText(item.text);
+      const existingIdx = unlinkedByNormTitle.get(norm);
+      if (existingIdx !== undefined) {
+        const existing = updatedTasks[existingIdx];
+        updatedTasks[existingIdx] = {
+          ...existing,
+          linkedChecklistId: item.id,
+          needsClientApproval: item.needsClientApproval,
+          status: item.completed ? 'completed' : existing.status,
+          updatedAt: nowIso,
+        };
+        linkedIds.add(item.id);
+        unlinkedByNormTitle.delete(norm);
+        linkedCount += 1;
+        continue;
+      }
+
+      const due = new Date(`${today}T00:00:00`);
+      due.setDate(due.getDate() + 10);
+      const dueIso = `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')}`;
+
+      updatedTasks.push({
+        id: createUniqueId('task'),
+        title: item.text,
+        description: item.notes || (item.needsClientApproval ? 'Needs client confirmation before sign-off.' : 'Synced from Deliverables Checklist.'),
+        priority: item.needsClientApproval ? 'medium' : 'high',
+        status: item.completed ? 'completed' : 'todo',
+        deadline: dueIso,
+        source: 'checklist',
+        linkedChecklistId: item.id,
+        needsClientApproval: item.needsClientApproval,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      linkedIds.add(item.id);
+      createdCount += 1;
+    }
+
+    if (createdCount === 0 && linkedCount === 0) {
+      notify('All checklist deliverables are already synced to the Kanban board.', 'success');
+      return;
+    }
+
+    const msg = `Synced checklist to Kanban (${createdCount} added${linkedCount > 0 ? `, ${linkedCount} linked` : ''}).`;
+    syncActiveProjectExtras({
+      tasks: updatedTasks,
+      activityLog: [makeActivity('task', msg), ...activityLog].slice(0, 40),
+    });
+    notify(msg, 'success');
+  }
+
+  function handleToggleTaskComplete(taskId: string, completed: boolean) {
+    const nowIso = new Date().toISOString();
+    const target = tasks.find((t) => t.id === taskId);
+    if (!target) return;
+    const nextTasks = tasks.map((t) =>
+      t.id === taskId
+        ? {
+            ...t,
+            status: completed ? ('completed' as const) : ('todo' as const),
+            updatedAt: nowIso,
+          }
+        : t
+    );
+    const msg = completed
+      ? `Completed task: ${target.title}`
+      : `Reopened task: ${target.title}`;
+    handleUpdateTasks(nextTasks, msg);
+  }
+
+  function handleUpdateSuggestions(nextSuggestions: SmartSuggestion[]) {
+    const prevRejected = suggestions.filter((s) => s.status === 'rejected').length;
+    const nextRejected = nextSuggestions.filter((s) => s.status === 'rejected').length;
+    const nextLog =
+      nextRejected > prevRejected
+        ? [makeActivity('suggestion', 'Rejected an AI smart suggestion.'), ...activityLog].slice(0, 40)
+        : activityLog;
+    syncActiveProjectExtras({ suggestions: nextSuggestions, activityLog: nextLog });
+  }
+
+  function handleAcceptSuggestion(suggestion: SmartSuggestion, saveAsConfirmed: boolean) {
+    if (!analysisResult) return;
+    const status: 'confirmed' | 'unclear' = saveAsConfirmed ? 'confirmed' : 'unclear';
+    const selectedOption =
+      suggestion.options[suggestion.selectedOptionIndex] ?? suggestion.options[0];
+    const resolvedTitle = (
+      suggestion.editedTitle.trim() ||
+      selectedOption?.label ||
+      suggestion.title
+    ).trim();
+    const resolvedDetail = (
+      suggestion.editedDetail.trim() ||
+      selectedOption?.detail ||
+      suggestion.rationale
+    ).trim();
+    const rawBriefLine = (
+      suggestion.editedBriefLine.trim() ||
+      selectedOption?.briefLine ||
+      `${resolvedTitle}: ${resolvedDetail}`
+    ).trim();
+    const suffix = saveAsConfirmed
+      ? '(Added via Smart Suggestion — client approved)'
+      : '(Added via Smart Suggestion — awaiting client confirmation)';
+    const taggedBriefLine = `${rawBriefLine} ${suffix}`;
+
+    const nowIso = new Date().toISOString();
+    const targetNorm = normalizeKeyText(suggestion.targetTitle);
+
+    let matchedOriginal: AnalysisItem | undefined;
+    let nextMissing = analysisResult.missing;
+    let nextUnclear = analysisResult.unclear;
+    let nextConfirmed = analysisResult.confirmed;
+
+    if (suggestion.targetCategory === 'missing') {
+      matchedOriginal = analysisResult.missing.find(
+        (item) => item.id === suggestion.targetId || normalizeKeyText(item.title) === targetNorm
+      );
+      if (matchedOriginal) {
+        nextMissing = analysisResult.missing.filter((item) => item.id !== matchedOriginal!.id);
+      }
+    } else if (suggestion.targetCategory === 'unclear') {
+      matchedOriginal = analysisResult.unclear.find(
+        (item) => item.id === suggestion.targetId || normalizeKeyText(item.title) === targetNorm
+      );
+      if (matchedOriginal) {
+        nextUnclear = analysisResult.unclear.filter((item) => item.id !== matchedOriginal!.id);
+      }
+    }
+
+    const createdItemId = createUniqueId('sug-item');
+    const resolvedItem: AnalysisItem = {
+      id: createdItemId,
+      title: resolvedTitle,
+      detail: resolvedDetail,
+      quote: matchedOriginal?.quote || '',
+      source: 'resolution',
+      resolutionNote: saveAsConfirmed
+        ? 'Accepted from AI Smart Suggestions (client approved).'
+        : 'Accepted from AI Smart Suggestions (awaiting client confirmation).',
+    };
+
+    if (status === 'confirmed') {
+      nextConfirmed = [...nextConfirmed, resolvedItem];
+    } else {
+      nextUnclear = [...nextUnclear, resolvedItem];
+    }
+
+    // Update Project Brief conservatively and remove matching missingInformation line when applicable.
+    let removedBriefMissingLine: string | undefined;
+    const nextBriefMissing = [...analysisResult.brief.missingInformation];
+    if (suggestion.targetCategory === 'missing') {
+      const needle = (matchedOriginal?.title || suggestion.targetTitle).toLowerCase().trim();
+      const tokens = needle.split(/\s+/).filter((t) => t.length > 3);
+      const matchIdx = nextBriefMissing.findIndex((line) => {
+        const lower = line.toLowerCase();
+        if (needle && lower.includes(needle)) return true;
+        return tokens.length >= 2 && tokens.filter((t) => lower.includes(t)).length >= 2;
+      });
+      if (matchIdx !== -1) {
+        removedBriefMissingLine = nextBriefMissing[matchIdx];
+        nextBriefMissing.splice(matchIdx, 1);
+      }
+    }
+
+    const nextBrief: ProjectBrief = {
+      ...analysisResult.brief,
+      missingInformation: nextBriefMissing,
+      confirmedRequirements:
+        status === 'confirmed'
+          ? [...analysisResult.brief.confirmedRequirements, taggedBriefLine]
+          : analysisResult.brief.confirmedRequirements,
+      unclearRequirements:
+        status === 'unclear'
+          ? [...analysisResult.brief.unclearRequirements, taggedBriefLine]
+          : analysisResult.brief.unclearRequirements,
+    };
+
+    const nextResult: BriefAnalysisResult = {
+      ...analysisResult,
+      missing: nextMissing,
+      unclear: nextUnclear,
+      confirmed: nextConfirmed,
+      brief: nextBrief,
+    };
+
+    const originalSnapshot: AnalysisItem = matchedOriginal ?? {
+      id: suggestion.targetId || createUniqueId('sug-orig'),
+      title: suggestion.targetTitle || suggestion.title,
+      detail: suggestion.rationale,
+      quote: '',
+    };
+
+    const record: ResolutionRecord = {
+      id: createUniqueId('rec'),
+      originalMissingItem: originalSnapshot,
+      method: 'remedy',
+      state: 'applied',
+      appliedStatus: status,
+      createdItemId,
+      updatedTitle: resolvedTitle,
+      updatedDetail: resolvedDetail,
+      userAnswerSummary: saveAsConfirmed
+        ? `Accepted AI Smart Suggestion (${resolvedTitle}) — marked client approved.`
+        : `Accepted AI Smart Suggestion (${resolvedTitle}) — awaiting client confirmation.`,
+      resolvedAt: nowIso,
+      removedBriefMissingLine,
+      addedBriefLine: taggedBriefLine,
+    };
+
+    const nextRecords = [
+      record,
+      ...resolutionRecords.filter(
+        (r) => !(r.state === 'pending' && r.originalMissingItem.id === originalSnapshot.id)
+      ),
+    ];
+
+    const nextSuggestions = suggestions.map((s) =>
+      s.id === suggestion.id
+        ? { ...s, status: 'accepted' as const, decidedAt: nowIso }
+        : s
+    );
+
+    const nextLog = [
+      makeActivity(
+        'suggestion',
+        `Accepted suggestion "${resolvedTitle}" (${saveAsConfirmed ? 'client approved' : 'awaiting approval'}).`
+      ),
+      ...activityLog,
+    ].slice(0, 40);
+
+    syncActiveReviewResult(nextResult, nextRecords, {
+      suggestions: nextSuggestions,
+      activityLog: nextLog,
+    });
+    notify(
+      saveAsConfirmed
+        ? 'Suggestion accepted as Confirmed and added to Project Brief.'
+        : 'Suggestion saved as Unclear (awaiting client confirmation) and added to Project Brief.',
+      'success'
+    );
+  }
+
+  function handleSaveMessage(entry: GeneratedMessageRecord) {
+    const nextHistory = [entry, ...messageHistory].slice(0, 30);
+    const nextLog = [
+      makeActivity('message', `Drafted ${entry.tone} client message: "${entry.subject}".`),
+      ...activityLog,
+    ].slice(0, 40);
+    syncActiveProjectExtras({ messageHistory: nextHistory, activityLog: nextLog });
+  }
+
+  function handleDeleteMessage(id: string) {
+    syncActiveProjectExtras({
+      messageHistory: messageHistory.filter((item) => item.id !== id),
+    });
+    notify('Saved message draft removed.', 'success');
+  }
+
+  function handleSaveAiHealthTips(tips: string[]) {
+    syncActiveProjectExtras({
+      aiHealthTips: tips,
+      activityLog: [
+        makeActivity('analysis', 'Refreshed AI project health recommendations.'),
+        ...activityLog,
+      ].slice(0, 40),
+    });
   }
 
   function openResolveForItem(itemId: string) {
@@ -636,6 +1418,11 @@ export default function App() {
 
   const reqMetrics = analysisResult ? calculateRequirementMetrics(analysisResult) : null;
   const taskMetrics = analysisResult ? calculateTaskMetrics(analysisResult.checklist) : null;
+  const kanbanMetrics = calculateKanbanMetrics(tasks);
+  const healthReport = analysisResult ? calculateProjectHealth(analysisResult, tasks) : null;
+  const pendingSuggestionsCount = suggestions.filter((s) => s.status === 'pending').length;
+  const openKanbanTasksCount =
+    kanbanMetrics.todo + kanbanMetrics.inProgress + kanbanMetrics.review;
   const guidance = INPUT_GUIDANCE[sourceType];
   const appliedResolutions = resolutionRecords.filter((r) => r.state === 'applied').length;
   const missingBaseline = analysisResult
@@ -653,6 +1440,7 @@ export default function App() {
             checklistCompleted={taskMetrics?.completed ?? 0}
             checklistTotal={taskMetrics?.total ?? 0}
             onNavigateView={navigateView}
+            onNewProject={() => startNewReview(true)}
             onOpenHelpChat={() => setHelpChatOpen(true)}
           />
         </div>
@@ -666,9 +1454,14 @@ export default function App() {
             questionsCount={analysisResult?.questions.length ?? 0}
             checklistCompleted={taskMetrics?.completed ?? 0}
             checklistTotal={taskMetrics?.total ?? 0}
+            healthScore={healthReport?.score}
+            pendingSuggestions={pendingSuggestionsCount}
+            openTasksCount={openKanbanTasksCount}
             mobileOpen={mobileMenuOpen}
             onCloseMobile={() => setMobileMenuOpen(false)}
-            onSelectView={(view) => navigateView(view)}
+            onSelectView={(view) =>
+              view === 'review' ? startNewReview(true) : navigateView(view)
+            }
           />
 
           <div className="flex min-h-screen flex-col lg:pl-64">
@@ -676,7 +1469,7 @@ export default function App() {
           activeView={activeView}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onNavigateView={navigateView}
-          onNewReview={() => startNewReview(false)}
+          onNewReview={() => startNewReview(true)}
         />
 
         {/* Toast Notification */}
@@ -717,11 +1510,121 @@ export default function App() {
                 checklistTotal={taskMetrics?.total ?? 0}
                 appliedResolutions={appliedResolutions}
                 onNavigateView={navigateView}
+                onNewProject={() => startNewReview(true)}
                 onTrySample={() =>
                   loadSample(SAMPLE_REQUESTS[0].text, SAMPLE_REQUESTS[0].label)
                 }
                 onOpenHelpChat={() => setHelpChatOpen(true)}
               />
+            )}
+
+            {/* FEATURE 2 & 5: INTERACTIVE AI DASHBOARD */}
+            {activeView === 'dashboard' && (
+              <div className="animate-view-in">
+                {!analysisResult ? (
+                  <EmptyWorkspaceState
+                    title="No project dashboard data yet"
+                    description="Analyse a client request to unlock your live AI Project Health Score, requirement charts, Kanban task breakdown, and activity feed."
+                    onStartReview={() => startNewReview(true)}
+                    onTrySample={() =>
+                      loadSample(SAMPLE_REQUESTS[0].text, SAMPLE_REQUESTS[0].label)
+                    }
+                  />
+                ) : (
+                  <DashboardView
+                    key={`dashboard-${activeProjectKey}`}
+                    result={analysisResult}
+                    tasks={tasks}
+                    suggestions={suggestions}
+                    resolutionRecords={resolutionRecords}
+                    activityLog={activityLog}
+                    aiHealthTips={aiHealthTips}
+                    onSaveAiHealthTips={handleSaveAiHealthTips}
+                    onNavigateView={navigateView}
+                    onNotify={notify}
+                  />
+                )}
+              </div>
+            )}
+
+            {/* FEATURE 1: AI SMART SUGGESTIONS */}
+            {activeView === 'suggestions' && (
+              <div className="animate-view-in">
+                {!analysisResult ? (
+                  <EmptyWorkspaceState
+                    title="No smart suggestions yet"
+                    description="Analyse a client request first so BriefReady can generate tailored solutions for your unclear and missing requirements."
+                    onStartReview={() => startNewReview(true)}
+                    onTrySample={() =>
+                      loadSample(SAMPLE_REQUESTS[0].text, SAMPLE_REQUESTS[0].label)
+                    }
+                  />
+                ) : (
+                  <SuggestionsView
+                    key={`suggestions-${activeProjectKey}`}
+                    result={analysisResult}
+                    sourceText={analyzedSource}
+                    suggestions={suggestions}
+                    resolutionRecords={resolutionRecords}
+                    onUpdateSuggestions={handleUpdateSuggestions}
+                    onAcceptSuggestion={handleAcceptSuggestion}
+                    onOpenBriefEditor={() => navigateView('brief')}
+                    onNotify={notify}
+                  />
+                )}
+              </div>
+            )}
+
+            {/* FEATURE 3: AI AUTO TASK GENERATION & KANBAN BOARD */}
+            {activeView === 'tasks' && (
+              <div className="animate-view-in">
+                {!analysisResult ? (
+                  <EmptyWorkspaceState
+                    title="No project tasks yet"
+                    description="Analyse a client request to automatically generate actionable Kanban tasks or sync your Deliverables Checklist."
+                    onStartReview={() => startNewReview(true)}
+                    onTrySample={() =>
+                      loadSample(SAMPLE_REQUESTS[0].text, SAMPLE_REQUESTS[0].label)
+                    }
+                  />
+                ) : (
+                  <TasksKanbanView
+                    key={`tasks-${activeProjectKey}`}
+                    result={analysisResult}
+                    tasks={tasks}
+                    onUpdateTasks={handleUpdateTasks}
+                    onSyncChecklist={handleSyncChecklistToTasks}
+                    onToggleTaskComplete={handleToggleTaskComplete}
+                    onNotify={notify}
+                  />
+                )}
+              </div>
+            )}
+
+            {/* FEATURE 4: SMART CLIENT MESSAGE GENERATOR */}
+            {activeView === 'messages' && (
+              <div className="animate-view-in">
+                {!analysisResult ? (
+                  <EmptyWorkspaceState
+                    title="No client messages to draft yet"
+                    description="Analyse a client request first so BriefReady can draft context-aware emails for missing info, approvals, or progress updates."
+                    onStartReview={() => startNewReview(true)}
+                    onTrySample={() =>
+                      loadSample(SAMPLE_REQUESTS[0].text, SAMPLE_REQUESTS[0].label)
+                    }
+                  />
+                ) : (
+                  <MessageGeneratorView
+                    key={`messages-${activeProjectKey}`}
+                    result={analysisResult}
+                    tasks={tasks}
+                    messageHistory={messageHistory}
+                    onSaveMessage={handleSaveMessage}
+                    onDeleteMessage={handleDeleteMessage}
+                    onNotify={notify}
+                  />
+                )}
+              </div>
             )}
 
             {/* PAGE 2: NEW PROJECT REVIEW */}
@@ -876,9 +1779,10 @@ export default function App() {
                           type="button"
                           disabled={isAnalyzing}
                           onClick={() => void runAnalysis()}
-                          className="rounded-lg border border-rose-400/40 bg-rose-500/20 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-500/30 whitespace-nowrap shrink-0 cursor-pointer"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/45 bg-rose-500/25 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-rose-500/35 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer min-h-[36px]"
                         >
-                          Try Again
+                          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                          Retry Analysis
                         </button>
                       </div>
                     )}
@@ -920,24 +1824,45 @@ export default function App() {
                   </div>
                 </div>
 
-                {isAnalyzing && <LoadingSkeleton />}
+                {isAnalyzing && (
+                  <LoadingSkeleton
+                    phase={analysisPhase}
+                    elapsedSec={analysisElapsedSec}
+                    timeoutSec={CLIENT_ANALYSIS_TIMEOUT_SEC}
+                    onCancel={cancelAnalysis}
+                  />
+                )}
 
-                {/* Session-Only Recent Reviews */}
+                {/* Saved Projects (Persisted in localStorage) */}
                 {!isAnalyzing && recentReviews.length > 0 && (
                   <section className="space-y-4">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
                         <Clock className="h-4 w-4 text-violet-400" aria-hidden="true" />
                         <h2 className="font-display text-base font-bold text-white">
-                          Recent Reviews (This Session)
+                          Saved Projects ({recentReviews.length})
                         </h2>
+                        <span className="text-[11px] text-slate-400">
+                          Saved in this browser
+                        </span>
                       </div>
                       <button
                         type="button"
                         onClick={() => {
+                          const removedIds = new Set(recentReviews.map((r) => r.id));
                           setRecentReviews([]);
-                          setActiveReviewId(null);
-                          notify('Session history cleared.', 'success');
+                          setChatByProjectId((prev) => {
+                            const copy: Record<string, ChatMessage[]> = {};
+                            for (const [k, v] of Object.entries(prev)) {
+                              if (!removedIds.has(k)) copy[k] = v;
+                            }
+                            return copy;
+                          });
+                          if (activeReviewId && removedIds.has(activeReviewId)) {
+                            resetActiveWorkspace('All saved projects cleared.');
+                          } else {
+                            notify('All saved projects cleared.', 'success');
+                          }
                         }}
                         className="text-xs font-medium text-slate-400 hover:text-white cursor-pointer"
                       >
@@ -952,21 +1877,33 @@ export default function App() {
                           hour: '2-digit',
                           minute: '2-digit',
                         });
+                        const isActiveProject = record.id === activeReviewId;
                         return (
                           <div
                             key={record.id}
-                            className="flex flex-col justify-between rounded-2xl border border-slate-700/70 dark-card-soft p-5"
+                            className={`flex flex-col justify-between rounded-2xl border p-5 transition-colors ${
+                              isActiveProject
+                                ? 'border-cyan-400/50 bg-cyan-500/[0.06]'
+                                : 'border-slate-700/70 dark-card-soft'
+                            }`}
                           >
                             <div>
                               <div className="flex items-start justify-between gap-2">
-                                <h3 className="font-display text-base font-bold text-white">
-                                  {record.result.projectTitle}
-                                </h3>
+                                <div className="min-w-0">
+                                  <h3 className="font-display text-base font-bold text-white">
+                                    {record.result.projectTitle}
+                                  </h3>
+                                  {isActiveProject && (
+                                    <span className="mt-1 inline-block text-[11px] font-semibold text-cyan-300">
+                                      Currently open
+                                    </span>
+                                  )}
+                                </div>
                                 <button
                                   type="button"
                                   onClick={() => deleteRecentReview(record.id)}
                                   aria-label={`Remove ${record.result.projectTitle}`}
-                                  className="rounded-md p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300 cursor-pointer"
+                                  className="rounded-md p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300 cursor-pointer shrink-0"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                                 </button>
@@ -980,7 +1917,7 @@ export default function App() {
                               onClick={() => openRecentReview(record)}
                               className="mt-4 inline-flex w-fit items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-600 transition-colors cursor-pointer"
                             >
-                              Open Results
+                              {isActiveProject ? 'View Results' : 'Open Results'}
                               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                             </button>
                           </div>
@@ -999,7 +1936,7 @@ export default function App() {
                   <EmptyWorkspaceState
                     title="No analysis results yet"
                     description="Run a project review first to see Confirmed, Unclear, and Missing requirements along with live distribution metrics."
-                    onStartReview={() => startNewReview(false)}
+                    onStartReview={() => startNewReview(true)}
                     onTrySample={() =>
                       loadSample(SAMPLE_REQUESTS[0].text, SAMPLE_REQUESTS[0].label)
                     }
@@ -1027,7 +1964,7 @@ export default function App() {
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0 no-print">
                         <CopyButton
-                          text={formatFullReportAsText(analysisResult)}
+                          text={formatFullReportAsText(analysisResult, resolutionRecords, tasks)}
                           label="Copy Full Report"
                           variant="primary"
                           theme="dark"
@@ -1035,6 +1972,14 @@ export default function App() {
                           onCopied={() => notify('Full report copied to clipboard.', 'success')}
                           onCopyError={() => notify('Could not copy automatically.', 'error')}
                         />
+                        <button
+                          type="button"
+                          onClick={handleDownloadReport}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700 hover:text-white whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
+                        >
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          Export .txt
+                        </button>
                         <button
                           type="button"
                           disabled={isAnalyzing}
@@ -1106,11 +2051,20 @@ export default function App() {
 
                     {/* 3 Intelligence Cards */}
                     <AnalysisView
+                      key={`analysis-${activeProjectKey}`}
                       result={analysisResult}
                       sourceText={analyzedSource}
                       initialFilter={analysisFilterPreset}
                       onUpdateCategory={updateCategory}
                       onResolveMissing={openResolveForItem}
+                      onNotify={notify}
+                    />
+
+                    {/* Deliverables Checklist (always generated and visible on Results) */}
+                    <ChecklistView
+                      key={`results-checklist-${activeProjectKey}`}
+                      checklist={analysisResult.checklist}
+                      onUpdateChecklist={updateChecklist}
                       onNotify={notify}
                     />
 
@@ -1166,13 +2120,14 @@ export default function App() {
                   <EmptyWorkspaceState
                     title="No missing requirements to resolve yet"
                     description="Analyse a client request first to identify missing project details and resolve them using guided questions, AI remedies, or contextual chat."
-                    onStartReview={() => startNewReview(false)}
+                    onStartReview={() => startNewReview(true)}
                     onTrySample={() =>
                       loadSample(SAMPLE_REQUESTS[0].text, SAMPLE_REQUESTS[0].label)
                     }
                   />
                 ) : (
                   <ResolveView
+                    key={`resolve-${activeProjectKey}`}
                     result={analysisResult}
                     sourceText={analyzedSource}
                     initialSelectedItemId={pendingResolveItemId}
@@ -1199,7 +2154,7 @@ export default function App() {
                   <EmptyWorkspaceState
                     title="No project brief generated yet"
                     description="Analyse a client request to populate your editable online Project Brief document and prioritised follow-up questions."
-                    onStartReview={() => startNewReview(false)}
+                    onStartReview={() => startNewReview(true)}
                     onTrySample={() =>
                       loadSample(SAMPLE_REQUESTS[0].text, SAMPLE_REQUESTS[0].label)
                     }
@@ -1244,7 +2199,7 @@ export default function App() {
 
                       <div className="flex flex-wrap items-center gap-2">
                         <CopyButton
-                          text={formatFullReportAsText(analysisResult)}
+                          text={formatFullReportAsText(analysisResult, resolutionRecords, tasks)}
                           label="Copy Full Report"
                           variant="primary"
                           theme="dark"
@@ -1252,6 +2207,14 @@ export default function App() {
                           onCopied={() => notify('Full report copied to clipboard.', 'success')}
                           onCopyError={() => notify('Could not copy automatically.', 'error')}
                         />
+                        <button
+                          type="button"
+                          onClick={handleDownloadReport}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700 hover:text-white whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
+                        >
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          Export .txt
+                        </button>
                         <button
                           type="button"
                           onClick={() => navigateView('progress')}
@@ -1265,6 +2228,7 @@ export default function App() {
 
                     {briefTab === 'document' ? (
                       <BriefView
+                        key={`brief-${activeProjectKey}`}
                         projectTitle={analysisResult.projectTitle}
                         brief={analysisResult.brief}
                         onUpdateTitle={updateTitle}
@@ -1273,6 +2237,7 @@ export default function App() {
                       />
                     ) : (
                       <QuestionsView
+                        key={`brief-questions-${activeProjectKey}`}
                         questions={analysisResult.questions}
                         onUpdateQuestions={updateQuestions}
                         onNotify={notify}
@@ -1290,7 +2255,7 @@ export default function App() {
                   <EmptyWorkspaceState
                     title="No deliverables checklist yet"
                     description="Analyse a client request to generate an actionable deliverables checklist with approval flags and live progress tracking."
-                    onStartReview={() => startNewReview(false)}
+                    onStartReview={() => startNewReview(true)}
                     onTrySample={() =>
                       loadSample(SAMPLE_REQUESTS[0].text, SAMPLE_REQUESTS[0].label)
                     }
@@ -1319,6 +2284,7 @@ export default function App() {
                       </button>
                     </div>
                     <ChecklistView
+                      key={`deliverables-checklist-${activeProjectKey}`}
                       checklist={analysisResult.checklist}
                       onUpdateChecklist={updateChecklist}
                       onNotify={notify}
@@ -1335,7 +2301,7 @@ export default function App() {
                   <EmptyWorkspaceState
                     title="No client questions generated yet"
                     description="Analyse a client request to create prioritised follow-up questions covering scope, budget, deadlines, and vague requirements."
-                    onStartReview={() => startNewReview(false)}
+                    onStartReview={() => startNewReview(true)}
                     onTrySample={() =>
                       loadSample(SAMPLE_REQUESTS[0].text, SAMPLE_REQUESTS[0].label)
                     }
@@ -1366,6 +2332,7 @@ export default function App() {
                       )}
                     </div>
                     <QuestionsView
+                      key={`questions-${activeProjectKey}`}
                       questions={analysisResult.questions}
                       onUpdateQuestions={updateQuestions}
                       onNotify={notify}
@@ -1382,7 +2349,7 @@ export default function App() {
                   <EmptyWorkspaceState
                     title="No project progress to track yet"
                     description="Start a project review to track Requirement Completeness, Missing Info Resolution, and Deliverables Completion side by side."
-                    onStartReview={() => startNewReview(false)}
+                    onStartReview={() => startNewReview(true)}
                     onTrySample={() =>
                       loadSample(SAMPLE_REQUESTS[0].text, SAMPLE_REQUESTS[0].label)
                     }
@@ -1401,15 +2368,25 @@ export default function App() {
                           Brief clarity, missing-item resolution, and deliverable completion are tracked separately for honest reporting.
                         </p>
                       </div>
-                      <CopyButton
-                        text={formatFullReportAsText(analysisResult)}
-                        label="Copy Full Report"
-                        variant="secondary"
-                        theme="dark"
-                        size="md"
-                        onCopied={() => notify('Full report copied to clipboard.', 'success')}
-                        onCopyError={() => notify('Could not copy automatically.', 'error')}
-                      />
+                      <div className="flex flex-wrap items-center gap-2 shrink-0 no-print">
+                        <CopyButton
+                          text={formatFullReportAsText(analysisResult, resolutionRecords, tasks)}
+                          label="Copy Full Report"
+                          variant="secondary"
+                          theme="dark"
+                          size="md"
+                          onCopied={() => notify('Full report copied to clipboard.', 'success')}
+                          onCopyError={() => notify('Could not copy automatically.', 'error')}
+                        />
+                        <button
+                          type="button"
+                          onClick={handleDownloadReport}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700 hover:text-white whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
+                        >
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          Export .txt
+                        </button>
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
@@ -1529,9 +2506,27 @@ export default function App() {
                         <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
                         Client Questions
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => navigateView('tasks')}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-4 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/20 cursor-pointer min-h-[38px]"
+                      >
+                        <KanbanSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                        Tasks &amp; Kanban ({kanbanMetrics.completed}/{kanbanMetrics.total})
+                      </button>
+                      {healthReport && (
+                        <button
+                          type="button"
+                          onClick={() => navigateView('dashboard')}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 hover:text-white cursor-pointer min-h-[38px]"
+                        >
+                          AI Health: {healthReport.score}/100 ({healthReport.status})
+                        </button>
+                      )}
                     </div>
 
                     <ChecklistView
+                      key={`progress-checklist-${activeProjectKey}`}
                       checklist={analysisResult.checklist}
                       onUpdateChecklist={updateChecklist}
                       onNotify={notify}
@@ -1543,7 +2538,7 @@ export default function App() {
 
             {/* PAGE 6: QUICK CHALLENGE MINI-GAME */}
             {activeView === 'challenge' && (
-              <QuickChallengeView onStartReview={() => startNewReview(false)} />
+              <QuickChallengeView onStartReview={() => startNewReview(true)} />
             )}
 
             {/* PAGE 7: QUALITY & RELIABILITY */}
@@ -1552,7 +2547,7 @@ export default function App() {
             {/* PAGE 8: ABOUT BRIEFREADY */}
             {activeView === 'about' && (
               <AboutView
-                onStartReview={() => startNewReview(false)}
+                onStartReview={() => startNewReview(true)}
                 onOpenChallenge={() => navigateView('challenge')}
               />
             )}
@@ -1573,12 +2568,17 @@ export default function App() {
         </>
       )}
 
-      {/* Global Floating AI Help Assistant */}
+      {/* Global Floating AI Help Assistant (strictly isolated per projectKey) */}
       <FloatingHelpChat
+        projectKey={activeProjectKey}
+        messages={chatByProjectId[activeProjectKey] ?? []}
+        onUpdateMessages={handleUpdateProjectChat}
         currentPage={activeView}
         analysisResult={analysisResult}
         sourceText={analyzedSource}
         resolutionRecords={resolutionRecords}
+        tasks={tasks}
+        suggestions={suggestions}
         isOpen={helpChatOpen}
         onOpenChange={setHelpChatOpen}
         onNavigateView={(view) => navigateView(view)}

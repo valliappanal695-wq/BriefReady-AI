@@ -7,8 +7,11 @@ import {
   FileText,
   Gamepad2,
   HelpCircle,
+  KanbanSquare,
+  LayoutDashboard,
   Lightbulb,
   ListChecks,
+  Mail,
   MessageCircle,
   MessageSquare,
   ShieldCheck,
@@ -36,6 +39,7 @@ interface OrbitHubViewProps {
       resolveTab?: ResolutionTab;
     }
   ) => void;
+  onNewProject: () => void;
   onTrySample: () => void;
   onOpenHelpChat: () => void;
 }
@@ -60,6 +64,7 @@ export function OrbitHubView({
   checklistTotal,
   appliedResolutions,
   onNavigateView,
+  onNewProject,
   onTrySample,
   onOpenHelpChat,
 }: OrbitHubViewProps) {
@@ -95,7 +100,7 @@ export function OrbitHubView({
         iconBg: 'bg-violet-500/15 text-violet-300 ring-violet-400/35',
         borderHover: 'hover:border-violet-400/60',
         Icon: Sparkles,
-        onSelect: () => onNavigateView('review'),
+        onSelect: onNewProject,
       },
       {
         id: 'ai-analysis',
@@ -197,6 +202,32 @@ export function OrbitHubView({
         onSelect: () => onNavigateView('resolve'),
       },
       {
+        id: 'smart-suggestions',
+        title: 'AI Smart Suggestions',
+        description:
+          'Review multiple AI-proposed solutions for every missing or unclear requirement—accept, edit, or reject to update your brief.',
+        cta: 'Open Suggestions',
+        metric: analysisResult ? `${missingCount + unclearCount} gaps` : 'Needs analysis',
+        accent: 'text-emerald-300',
+        iconBg: 'bg-emerald-500/15 text-emerald-300 ring-emerald-400/35',
+        borderHover: 'hover:border-emerald-400/60',
+        Icon: Sparkles,
+        onSelect: () => onNavigateView('suggestions'),
+      },
+      {
+        id: 'client-messages',
+        title: 'Smart Client Messages',
+        description:
+          'Generate editable emails for missing info, approvals, clarifications, or progress updates in friendly, professional, or formal tones.',
+        cta: 'Draft Message',
+        metric: 'Manual send only',
+        accent: 'text-cyan-300',
+        iconBg: 'bg-cyan-500/15 text-cyan-300 ring-cyan-400/35',
+        borderHover: 'hover:border-cyan-400/60',
+        Icon: Mail,
+        onSelect: () => onNavigateView('messages'),
+      },
+      {
         id: 'client-questions',
         title: 'Client Questions',
         description:
@@ -217,6 +248,32 @@ export function OrbitHubView({
       'Refine the final project brief document, track deliverables and progress, audit quality standards, and sharpen your review skills.';
     accentGrad = 'from-blue-300 via-cyan-300 to-emerald-300';
     items = [
+      {
+        id: 'ai-dashboard',
+        title: 'Interactive AI Dashboard',
+        description:
+          'View your 0–100 Project Health Score, interactive requirement & task charts, alerts, AI tips, and recent activity.',
+        cta: 'Open Dashboard',
+        metric: analysisResult ? `${totalReqs} requirements` : 'No review yet',
+        accent: 'text-cyan-300',
+        iconBg: 'bg-cyan-500/15 text-cyan-300 ring-cyan-400/35',
+        borderHover: 'hover:border-cyan-400/60',
+        Icon: LayoutDashboard,
+        onSelect: () => onNavigateView('dashboard'),
+      },
+      {
+        id: 'tasks-kanban',
+        title: 'Tasks & Kanban Board',
+        description:
+          'Auto-generate tasks from confirmed requirements, drag cards across 4 columns, track overdue deadlines, and sync your checklist.',
+        cta: 'Open Kanban',
+        metric: analysisResult ? `${checklistCompleted}/${checklistTotal} checklist` : '0 tasks',
+        accent: 'text-violet-300',
+        iconBg: 'bg-violet-500/15 text-violet-300 ring-violet-400/35',
+        borderHover: 'hover:border-violet-400/60',
+        Icon: KanbanSquare,
+        onSelect: () => onNavigateView('tasks'),
+      },
       {
         id: 'brief-editor',
         title: 'Project Brief Editor',

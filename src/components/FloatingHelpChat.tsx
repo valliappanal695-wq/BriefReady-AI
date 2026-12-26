@@ -8,18 +8,32 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { BriefAnalysisResult, ChatMessage, ResolutionRecord } from '../types/brief';
+import type {
+  BriefAnalysisResult,
+  ChatMessage,
+  ProjectTask,
+  ResolutionRecord,
+  SmartSuggestion,
+} from '../types/brief';
+import { calculateKanbanMetrics, calculateProjectHealth } from '../utils/metrics';
 import type { AppView } from './Header';
 
 interface FloatingHelpChatProps {
+  projectKey: string;
+  messages: ChatMessage[];
+  onUpdateMessages: (projectKey: string, nextMessages: ChatMessage[]) => void;
   currentPage: AppView;
   analysisResult: BriefAnalysisResult | null;
   sourceText: string;
   resolutionRecords: ResolutionRecord[];
+  tasks?: ProjectTask[];
+  suggestions?: SmartSuggestion[];
   isOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   onNavigateView: (view: AppView) => void;
 }
+
+const HELP_CHAT_CLIENT_TIMEOUT_MS = 25000;
 
 const DEFAULT_PROMPTS_NO_PROJECT = [
   'How does BriefReady work?',
@@ -37,15 +51,25 @@ const DEFAULT_PROMPTS_WITH_PROJECT = [
 function buildContextSummary(
   result: BriefAnalysisResult | null,
   sourceText: string,
-  resolutionRecords: ResolutionRecord[]
+  resolutionRecords: ResolutionRecord[],
+  tasks: ProjectTask[] = [],
+  suggestions: SmartSuggestion[] = []
 ): string {
   if (!result) return '';
   const pendingCount = resolutionRecords.filter((r) => r.state === 'pending').length;
   const resolvedCount = resolutionRecords.filter((r) => r.state === 'applied').length;
+  const health = calculateProjectHealth(result, tasks);
+  const kanban = calculateKanbanMetrics(tasks);
+  const pendingSugCount = suggestions.filter((s) => s.status === 'pending').length;
   return [
     `Project Title: ${result.projectTitle}`,
+    `Project Health Score: ${health.score}/100 (${health.status})`,
     `Summary: ${result.summaryNote}`,
     `Counts: ${result.confirmed.length} Confirmed, ${result.unclear.length} Unclear, ${result.missing.length} Missing remaining, ${resolvedCount} resolved, ${pendingCount} pending client confirmation.`,
+    `Smart Suggestions Pending: ${pendingSugCount}`,
+    tasks.length > 0
+      ? `Kanban Tasks: ${kanban.completed}/${kanban.total} completed, ${kanban.inProgress} in progress, ${kanban.review} in review, ${kanban.overdue} overdue.`
+      : 'Kanban Tasks: None created yet.',
     `Original Client Message:\n${sourceText.slice(0, 4000)}`,
     `Confirmed Items: ${result.confirmed.map((i) => i.title).join('; ') || 'None'}`,
     `Unclear Items: ${result.unclear.map((i) => i.title).join('; ') || 'None'}`,
@@ -62,10 +86,15 @@ function buildContextSummary(
 }
 
 export function FloatingHelpChat({
+  projectKey,
+  messages,
+  onUpdateMessages,
   currentPage,
   analysisResult,
   sourceText,
   resolutionRecords,
+  tasks = [],
+  suggestions = [],
   isOpen: controlledOpen,
   onOpenChange,
   onNavigateView,
@@ -78,13 +107,35 @@ export function FloatingHelpChat({
     onOpenChange?.(value);
   };
 
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
 
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const activeProjectKeyRef = useRef<string>(projectKey);
+  const didTimeoutRef = useRef(false);
+
+  // Immediately cancel any in-flight help request and reset transient UI state on project switch.
+  useEffect(() => {
+    activeProjectKeyRef.current = projectKey;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    didTimeoutRef.current = false;
+    setLoading(false);
+    setError(null);
+    setLastFailedPrompt(null);
+    setInput('');
+  }, [projectKey]);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -107,21 +158,45 @@ export function FloatingHelpChat({
     ? DEFAULT_PROMPTS_WITH_PROJECT
     : DEFAULT_PROMPTS_NO_PROJECT;
 
-  async function sendMessage(textOverride?: string) {
+  async function sendMessage(textOverride?: string, isRetry = false) {
     if (loading) return;
     const text = (textOverride ?? input).trim();
     if (!text) return;
 
+    const requestKey = projectKey;
+    const priorMessages = isRetry ? messages : messages;
     const userMsg: ChatMessage = {
-      id: `hc-u-${Date.now()}`,
+      id: `hc-u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       role: 'user',
       content: text,
     };
-    const nextMessages = [...messages, userMsg];
-    setMessages(nextMessages);
-    setInput('');
+
+    const nextMessages =
+      isRetry &&
+      priorMessages.length > 0 &&
+      priorMessages[priorMessages.length - 1].role === 'user' &&
+      priorMessages[priorMessages.length - 1].content === text
+        ? priorMessages
+        : [...priorMessages, userMsg];
+
+    const historyForApi = (
+      isRetry && nextMessages === priorMessages ? priorMessages.slice(0, -1) : priorMessages
+    ).map((m) => ({ role: m.role, content: m.content }));
+
+    onUpdateMessages(requestKey, nextMessages);
+    if (!isRetry) setInput('');
     setError(null);
+    setLastFailedPrompt(null);
     setLoading(true);
+    didTimeoutRef.current = false;
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const timeoutId = window.setTimeout(() => {
+      didTimeoutRef.current = true;
+      controller.abort();
+    }, HELP_CHAT_CLIENT_TIMEOUT_MS);
 
     try {
       const response = await fetch('/api/help-chat', {
@@ -130,37 +205,60 @@ export function FloatingHelpChat({
         body: JSON.stringify({
           message: text,
           currentPage,
-          contextSummary: buildContextSummary(analysisResult, sourceText, resolutionRecords),
-          history: messages.map((m) => ({ role: m.role, content: m.content })),
+          contextSummary: buildContextSummary(
+            analysisResult,
+            sourceText,
+            resolutionRecords,
+            tasks,
+            suggestions
+          ),
+          history: historyForApi,
         }),
+        signal: controller.signal,
       });
+
       const data = (await response.json().catch(() => null)) as {
         reply?: string;
         action?: ChatMessage['action'];
         error?: string;
       } | null;
 
+      // Strictly discard responses if the user switched projects or started a new one mid-request.
+      if (activeProjectKeyRef.current !== requestKey) return;
+
       if (!response.ok || !data?.reply) {
         throw new Error(data?.error || 'BriefReady AI Help could not respond right now.');
       }
 
-      setMessages([
+      onUpdateMessages(requestKey, [
         ...nextMessages,
         {
-          id: `hc-a-${Date.now()}`,
+          id: `hc-a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           role: 'assistant',
           content: data.reply,
           action: data.action,
         },
       ]);
     } catch (err) {
+      if (activeProjectKeyRef.current !== requestKey) return;
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
+      if (isAbort && !didTimeoutRef.current) return;
+      setLastFailedPrompt(text);
       setError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to reach BriefReady AI Help. Please try again.'
+        isAbort && didTimeoutRef.current
+          ? 'The assistant timed out. Please click Retry to try again.'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to reach BriefReady AI Help. Please try again.'
       );
     } finally {
-      setLoading(false);
+      window.clearTimeout(timeoutId);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        if (activeProjectKeyRef.current === requestKey) {
+          setLoading(false);
+        }
+      }
     }
   }
 
@@ -194,11 +292,14 @@ export function FloatingHelpChat({
                 <button
                   type="button"
                   onClick={() => {
-                    setMessages([]);
+                    abortControllerRef.current?.abort();
+                    setLoading(false);
+                    onUpdateMessages(projectKey, []);
                     setError(null);
+                    setLastFailedPrompt(null);
                   }}
-                  aria-label="Clear chat history"
-                  title="Clear chat"
+                  aria-label="Clear chat history for this project"
+                  title="Clear project chat"
                   className="rounded-lg p-1.5 text-white/80 hover:bg-white/15 hover:text-white cursor-pointer"
                 >
                   <Trash2 className="h-4 w-4" aria-hidden="true" />
@@ -285,9 +386,19 @@ export function FloatingHelpChat({
             {error && (
               <div
                 role="alert"
-                className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200"
               >
-                {error}
+                <span className="min-w-0 flex-1">{error}</span>
+                {lastFailedPrompt && (
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => void sendMessage(lastFailedPrompt, true)}
+                    className="rounded-md border border-rose-400/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500/30 disabled:opacity-50 cursor-pointer shrink-0"
+                  >
+                    Retry
+                  </button>
+                )}
               </div>
             )}
             <div ref={endRef} />

@@ -7,12 +7,16 @@ import {
   Gamepad2,
   Home,
   Info,
+  KanbanSquare,
   Layers,
+  LayoutDashboard,
   Lightbulb,
+  Mail,
   MessageSquare,
   ShieldCheck,
   Sparkles,
   TrendingUp,
+  Wand2,
   X,
 } from 'lucide-react';
 import type { AppView } from './Header';
@@ -25,6 +29,9 @@ interface SidebarProps {
   questionsCount: number;
   checklistCompleted: number;
   checklistTotal: number;
+  healthScore?: number;
+  pendingSuggestions?: number;
+  openTasksCount?: number;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onSelectView: (view: AppView) => void;
@@ -45,8 +52,12 @@ const ORBIT_HUB_NAV: NavEntry[] = [
 
 const WORKFLOW_NAV: NavEntry[] = [
   { id: 'review', label: 'New Project', Icon: Sparkles },
+  { id: 'dashboard', label: 'AI Dashboard', Icon: LayoutDashboard },
   { id: 'results', label: 'Analysis Results', Icon: BarChart3 },
   { id: 'resolve', label: 'Resolve Missing', Icon: Lightbulb },
+  { id: 'suggestions', label: 'Smart Suggestions', Icon: Wand2 },
+  { id: 'tasks', label: 'Tasks & Kanban', Icon: KanbanSquare },
+  { id: 'messages', label: 'Client Messages', Icon: Mail },
   { id: 'brief', label: 'Project Brief', Icon: FileText },
   { id: 'deliverables', label: 'Deliverables', Icon: ClipboardCheck },
   { id: 'questions', label: 'Client Questions', Icon: MessageSquare },
@@ -67,6 +78,9 @@ export function Sidebar({
   questionsCount,
   checklistCompleted,
   checklistTotal,
+  healthScore,
+  pendingSuggestions = 0,
+  openTasksCount = 0,
   mobileOpen,
   onCloseMobile,
   onSelectView,
@@ -97,10 +111,16 @@ export function Sidebar({
             const ItemIcon = item.Icon;
 
             let badge: string | null = null;
-            if (item.id === 'results' && hasActiveAnalysis) {
+            if (item.id === 'dashboard' && hasActiveAnalysis && healthScore !== undefined) {
+              badge = `${healthScore}`;
+            } else if (item.id === 'results' && hasActiveAnalysis) {
               badge = String(requirementTotal);
             } else if (item.id === 'resolve' && hasActiveAnalysis) {
               badge = String(missingRemaining);
+            } else if (item.id === 'suggestions' && hasActiveAnalysis && pendingSuggestions > 0) {
+              badge = String(pendingSuggestions);
+            } else if (item.id === 'tasks' && hasActiveAnalysis && openTasksCount > 0) {
+              badge = String(openTasksCount);
             } else if (item.id === 'questions' && hasActiveAnalysis) {
               badge = String(questionsCount);
             } else if (item.id === 'deliverables' && hasActiveAnalysis) {
@@ -193,7 +213,7 @@ export function Sidebar({
           <span>No sign-in required</span>
         </div>
         <p className="mt-1.5 leading-relaxed text-slate-400">
-          Client requests stay in session memory only and are processed statelessly.
+          Projects are saved locally in this browser. AI requests are processed statelessly.
         </p>
       </div>
     </div>

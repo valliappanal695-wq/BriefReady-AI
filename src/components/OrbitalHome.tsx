@@ -25,6 +25,7 @@ interface OrbitalHomeProps {
       resolveTab?: ResolutionTab;
     }
   ) => void;
+  onNewProject: () => void;
   onOpenHelpChat: () => void;
 }
 
@@ -213,6 +214,7 @@ function easeInOutCubic(t: number): number {
 
 export function OrbitalHome({
   onNavigateView,
+  onNewProject,
 }: OrbitalHomeProps) {
   const [burstKey, setBurstKey] = useState(1);
   const [isPaused, setIsPaused] = useState(false);
@@ -698,7 +700,7 @@ export function OrbitalHome({
 
         <button
           type="button"
-          onClick={() => onNavigateView('review')}
+          onClick={onNewProject}
           className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-violet-600 via-indigo-600 to-cyan-600 px-4 py-2 text-xs sm:text-sm font-semibold text-white shadow-lg shadow-indigo-950/50 transition-all hover:from-violet-500 hover:via-indigo-500 hover:to-cyan-500 active:scale-[0.98] whitespace-nowrap shrink-0 cursor-pointer min-h-[38px]"
         >
           <span>New Project</span>

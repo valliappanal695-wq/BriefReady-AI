@@ -120,6 +120,13 @@ export interface ChatMessage {
     label: string;
     targetView:
       | 'home'
+      | 'workspace'
+      | 'resolution-center'
+      | 'management'
+      | 'dashboard'
+      | 'suggestions'
+      | 'tasks'
+      | 'messages'
       | 'review'
       | 'results'
       | 'resolve'
@@ -131,4 +138,114 @@ export interface ChatMessage {
       | 'quality'
       | 'about';
   };
+}
+
+/* ---- 1. AI Smart Suggestions ---- */
+
+export interface SuggestionOption {
+  label: string;
+  detail: string;
+  briefLine: string;
+}
+
+export type SuggestionStatus = 'pending' | 'accepted' | 'rejected';
+
+export interface SmartSuggestion {
+  id: string;
+  targetId: string;
+  targetCategory: 'missing' | 'unclear' | 'general';
+  targetTitle: string;
+  title: string;
+  rationale: string;
+  options: SuggestionOption[];
+  selectedOptionIndex: number;
+  editedTitle: string;
+  editedDetail: string;
+  editedBriefLine: string;
+  status: SuggestionStatus;
+  createdAt: string;
+  decidedAt?: string;
+}
+
+/* ---- 2. AI Project Health Score ---- */
+
+export type ProjectHealthStatus = 'Healthy' | 'At Risk' | 'Needs Attention';
+
+export interface HealthReason {
+  label: string;
+  impact: string;
+  positive: boolean;
+}
+
+export interface ProjectHealthReport {
+  score: number;
+  status: ProjectHealthStatus;
+  tone: 'emerald' | 'amber' | 'rose';
+  reasons: HealthReason[];
+  recommendations: string[];
+  breakdown: {
+    clarityScore: number;
+    missingPenalty: number;
+    approvalPenalty: number;
+    taskProgressScore: number;
+    overduePenalty: number;
+  };
+}
+
+/* ---- 3. AI Auto Task Generation & Kanban Board ---- */
+
+export type TaskPriority = 'critical' | 'high' | 'medium' | 'low';
+export type TaskStatus = 'todo' | 'in_progress' | 'review' | 'completed';
+
+export interface ProjectTask {
+  id: string;
+  title: string;
+  description: string;
+  priority: TaskPriority;
+  deadline: string; // YYYY-MM-DD or ''
+  status: TaskStatus;
+  source: 'ai' | 'manual' | 'checklist';
+  sourceRequirementTitle?: string;
+  linkedChecklistId?: string;
+  needsClientApproval?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/* ---- 4. Smart Client Message Generator ---- */
+
+export type ClientMessageType =
+  | 'missing_info'
+  | 'approval'
+  | 'clarify_unclear'
+  | 'progress_update';
+
+export type ClientMessageTone = 'friendly' | 'professional' | 'formal';
+
+export interface GeneratedMessageRecord {
+  id: string;
+  type: ClientMessageType;
+  tone: ClientMessageTone;
+  subject: string;
+  body: string;
+  createdAt: string;
+}
+
+/* ---- 5. Project Activity History ---- */
+
+export type ActivityType =
+  | 'analysis'
+  | 'suggestion'
+  | 'task'
+  | 'checklist'
+  | 'message'
+  | 'brief'
+  | 'resolution'
+  | 'health';
+
+export interface ActivityEntry {
+  id: string;
+  type: ActivityType;
+  message: string;
+  timestamp: string;
 }

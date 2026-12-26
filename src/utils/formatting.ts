@@ -1,4 +1,12 @@
-import type { BriefAnalysisResult, ChecklistItem, ClientQuestion, ProjectBrief } from '../types/brief';
+import type {
+  BriefAnalysisResult,
+  ChecklistItem,
+  ClientQuestion,
+  ProjectBrief,
+  ProjectTask,
+  ResolutionRecord,
+} from '../types/brief';
+import { calculateKanbanMetrics, calculateProjectHealth, isTaskOverdue } from './metrics';
 
 /**
  * Normalizes whitespace and quotes to check whether a model-extracted quote
@@ -86,14 +94,21 @@ export function formatBriefAsText(projectTitle: string, brief: ProjectBrief): st
 }
 
 export function formatChecklistAsText(checklist: ChecklistItem[]): string {
-  if (checklist.length === 0) return 'Deliverables Checklist\n\nNo items yet.';
+  if (checklist.length === 0) return 'DELIVERABLES CHECKLIST\n\nNo items yet.';
+  const completedCount = checklist.filter((item) => item.completed).length;
+  const pendingCount = checklist.length - completedCount;
   const lines = checklist.map((item) => {
     const check = item.completed ? '[x]' : '[ ]';
     const flag = item.needsClientApproval ? ' (Needs client approval)' : '';
     const note = item.notes ? `\n    Note: ${item.notes}` : '';
     return `${check} ${item.text}${flag}${note}`;
   });
-  return ['DELIVERABLES CHECKLIST', '', ...lines].join('\n');
+  return [
+    'DELIVERABLES CHECKLIST',
+    `${completedCount} completed · ${pendingCount} pending · ${checklist.length} total`,
+    '',
+    ...lines,
+  ].join('\n');
 }
 
 export function formatQuestionsAsText(questions: ClientQuestion[]): string {
@@ -155,15 +170,99 @@ export function formatAnalysisAsText(result: BriefAnalysisResult): string {
   ].join('\n');
 }
 
-export function formatFullReportAsText(result: BriefAnalysisResult): string {
+export function formatResolutionHistoryAsText(
+  resolutionRecords: ResolutionRecord[] = []
+): string {
+  const lines = ['RESOLUTION HISTORY', ''];
+  if (resolutionRecords.length === 0) {
+    lines.push('No missing-requirement resolutions recorded yet.');
+    return lines.join('\n');
+  }
+
+  const applied = resolutionRecords.filter((r) => r.state === 'applied');
+  const pending = resolutionRecords.filter((r) => r.state === 'pending');
+
+  lines.push(`${applied.length} resolved · ${pending.length} pending client confirmation`);
+  lines.push('');
+
+  if (applied.length > 0) {
+    lines.push('Applied Resolutions');
+    applied.forEach((rec, idx) => {
+      const destination = rec.appliedStatus === 'confirmed' ? 'Confirmed' : 'Unclear (needs follow-up)';
+      const methodLabel =
+        rec.method === 'guided'
+          ? 'Guided Questions'
+          : rec.method === 'remedy'
+            ? 'Client Confirmed Remedy'
+            : 'Resolution Assistant';
+      const dateStr = rec.resolvedAt ? new Date(rec.resolvedAt).toLocaleString() : 'Unknown date';
+      lines.push(`${idx + 1}. ${rec.updatedTitle} [Moved to ${destination}]`);
+      lines.push(`   Original missing item: ${rec.originalMissingItem.title}`);
+      lines.push(`   Method: ${methodLabel} · Recorded: ${dateStr}`);
+      if (rec.updatedDetail) {
+        lines.push(`   Decision: ${rec.updatedDetail}`);
+      }
+      if (rec.userAnswerSummary && rec.userAnswerSummary !== rec.updatedDetail) {
+        lines.push(`   Answers / Notes: ${rec.userAnswerSummary}`);
+      }
+    });
+    lines.push('');
+  }
+
+  if (pending.length > 0) {
+    lines.push('Pending Client Confirmation');
+    pending.forEach((rec, idx) => {
+      const dateStr = rec.resolvedAt ? new Date(rec.resolvedAt).toLocaleString() : 'Unknown date';
+      lines.push(`${idx + 1}. ${rec.originalMissingItem.title} [Awaiting client confirmation]`);
+      lines.push(`   Recorded: ${dateStr}`);
+      if (rec.updatedDetail) {
+        lines.push(`   Note: ${rec.updatedDetail}`);
+      }
+    });
+  }
+
+  return lines.join('\n').trim();
+}
+
+export function formatTasksAsText(tasks: ProjectTask[] = []): string {
+  const lines = ['TASKS & KANBAN SUMMARY', ''];
+  if (tasks.length === 0) {
+    lines.push('No Kanban tasks created yet.');
+    return lines.join('\n');
+  }
+  const m = calculateKanbanMetrics(tasks);
+  lines.push(
+    `${m.completed} completed · ${m.inProgress} in progress · ${m.review} in review · ${m.todo} to do · ${m.overdue} overdue`
+  );
+  lines.push('');
+  tasks.forEach((task) => {
+    const overdueTag = isTaskOverdue(task) ? ' [OVERDUE]' : '';
+    const due = task.deadline ? ` (Due: ${task.deadline})` : '';
+    lines.push(`- [${task.status.toUpperCase()}] [${task.priority.toUpperCase()}] ${task.title}${due}${overdueTag}`);
+  });
+  return lines.join('\n');
+}
+
+export function formatFullReportAsText(
+  result: BriefAnalysisResult,
+  resolutionRecords: ResolutionRecord[] = [],
+  tasks: ProjectTask[] = []
+): string {
   const divider = '\n' + '—'.repeat(40) + '\n\n';
-  return [
+  const health = calculateProjectHealth(result, tasks);
+  const sections = [
     `BRIEFREADY REPORT — ${result.projectTitle}`,
+    `Project Health Score: ${health.score}/100 (${health.status})`,
     result.summaryNote,
     divider + formatAnalysisAsText(result),
     divider + formatBriefAsText(result.projectTitle, result.brief),
     divider + formatChecklistAsText(result.checklist),
     divider + formatQuestionsAsText(result.questions),
-    '',
-  ].join('\n');
+    divider + formatResolutionHistoryAsText(resolutionRecords),
+  ];
+  if (tasks.length > 0) {
+    sections.push(divider + formatTasksAsText(tasks));
+  }
+  sections.push('');
+  return sections.join('\n');
 }
